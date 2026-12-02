@@ -34,9 +34,12 @@ if [ -z "${JWT_KEY:-}" ]; then
     exit 1
 fi
 
-# Gateway base from YT_PUBLIC_BASE_URL; fall back to the known prod value.
-API_BASE="${YT_PUBLIC_BASE_URL:-https://18.153.244.141:6700}"
-API_BASE="${API_BASE%/}"
+# Gateway base from YT_PUBLIC_BASE_URL — required (no IP fallback).
+if [ -z "${YT_PUBLIC_BASE_URL:-}" ]; then
+    echo "FAIL: YT_PUBLIC_BASE_URL is empty/missing in aws/.env.prod — cannot reach the Gateway" >&2
+    exit 1
+fi
+API_BASE="${YT_PUBLIC_BASE_URL%/}"
 ENDPOINT="${API_BASE}/api/v1/yt/downloads/mp3"
 
 # Mint a short-lived HS256 JWT (iss/aud are the PROD values — NOT the

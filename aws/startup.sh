@@ -5,7 +5,7 @@ set -euo pipefail
 
 # Signal the health watchdog to stand down while we (re)start the stack.
 touch /tmp/jiapp_deploying
-trap 'rm -f /tmp/jiapp_deploying' EXIT
+trap 'rm -f /tmp/jiapp_deploying; [[ -n "${DNS_PID:-}" ]] && kill "$DNS_PID" 2>/dev/null || true' EXIT
 
 # Retry AWS credential check — IMDS can lag behind boot on t4g/ARM
 ACCOUNT_ID=""
@@ -33,6 +33,48 @@ cd /opt/jiapp
 # Source secrets first (JWT_KEY, CERT_PASSWORD, etc.) — may contain stale IMAGE_TAG
 set -a; source /opt/jiapp/.env; set +a
 
+# Refresh the DuckDNS A record for this boot's auto-assigned public IP.
+# Fail-open: a DNS hiccup must never block the stack from starting.
+update_public_dns() {
+    if [[ -z "${PUBLIC_HOSTNAME:-}" ]] || [[ -z "${DUCKDNS_TOKEN:-}" ]]; then
+        echo "[$(date)] DDNS: PUBLIC_HOSTNAME/DUCKDNS_TOKEN not set — skipping public DNS update"
+        return 0
+    fi
+
+    if [[ "$PUBLIC_HOSTNAME" != *.duckdns.org ]]; then
+        echo "[$(date)] ERROR: DDNS: PUBLIC_HOSTNAME '$PUBLIC_HOSTNAME' is not a *.duckdns.org name — skipping" >&2
+        return 0
+    fi
+
+    local subdomain="${PUBLIC_HOSTNAME%.duckdns.org}"
+    local imds_token public_ip
+    imds_token=$(curl -s --connect-timeout 2 --max-time 5 --fail -X PUT "http://169.254.169.254/latest/api/token" \
+        -H "X-aws-ec2-metadata-token-ttl-seconds: 60" 2>/dev/null || echo "")
+    public_ip=$(curl -s --connect-timeout 2 --max-time 5 --fail -H "X-aws-ec2-metadata-token: ${imds_token}" \
+        "http://169.254.169.254/latest/meta-data/public-ipv4" 2>/dev/null || echo "")
+    if [ -z "$public_ip" ]; then
+        echo "[$(date)] ERROR: DDNS: could not read public IPv4 from instance metadata" >&2
+        return 0
+    fi
+
+    local attempt response
+    for attempt in $(seq 1 5); do
+        response=$(printf 'url = "https://www.duckdns.org/update?domains=%s&token=%s&ip=%s"\n' "$subdomain" "$DUCKDNS_TOKEN" "$public_ip" \
+            | curl -s --max-time 10 --config - 2>/dev/null || echo "")
+        if [[ "$response" = "OK" ]]; then
+            echo "[$(date)] DDNS: ${PUBLIC_HOSTNAME} -> ${public_ip}"
+            return 0
+        fi
+        echo "[$(date)] DDNS: update failed (attempt ${attempt}/5)"
+        if [[ "$attempt" -lt 5 ]]; then
+            sleep 5
+        fi
+    done
+
+    echo "[$(date)] ERROR: DDNS: update for ${PUBLIC_HOSTNAME} failed after 5 attempts" >&2
+    return 0
+}
+
 # Pull latest deploy tag from S3 (takes priority over any stale IMAGE_TAG in .env)
 IMAGE_TAG=$(aws s3 cp "s3://${BUCKET}/current-tag.txt" - 2>/dev/null || echo "latest")
 echo "[$(date)] Deploying IMAGE_TAG=${IMAGE_TAG}"
@@ -50,6 +92,10 @@ done
 # Export for docker compose interpolation
 export IMAGE_TAG
 export ECR_BASE="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com/jiapp"
+
+# Refresh DNS in parallel with the image pull.
+update_public_dns &
+DNS_PID=$!
 
 # Pull images
 echo "[$(date)] Pulling images..."
@@ -69,4 +115,16 @@ for i in $(seq 1 30); do
     sleep 2
 done
 
+# Wait for the DDNS job, but never defer startup by more than 30s.
+for _ in $(seq 1 30); do
+    if ! kill -0 "$DNS_PID" 2>/dev/null; then
+        break
+    fi
+    sleep 1
+done
+if kill -0 "$DNS_PID" 2>/dev/null; then
+    echo "[$(date)] DDNS: update still running after 30s — continuing" >&2
+    kill "$DNS_PID" 2>/dev/null || true
+fi
+wait "$DNS_PID" || true
 echo "[$(date)] Startup complete — IMAGE_TAG=${IMAGE_TAG}"
