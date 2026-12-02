@@ -103,8 +103,16 @@ if $PROD; then
         error "JIAPP_API_URL not set in .env — required for PROD build"
         exit 1
     fi
-    PROD_HOST=$(echo "$API_BASE_URL" | sed -E 's|^https?://([^:/]+).*|\1|')
-    if [ -z "$PROD_HOST" ] || [[ "$PROD_HOST" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    if [[ "$API_BASE_URL" != https://* ]]; then
+        error "PROD JIAPP_API_URL must start with https:// — got '$API_BASE_URL'"
+        exit 1
+    fi
+    PROD_HOST="${API_BASE_URL#https://}"
+    PROD_HOST="${PROD_HOST%%/*}"
+    PROD_HOST="${PROD_HOST%%:*}"
+    if [[ -z "$PROD_HOST" ]] || [[ "$PROD_HOST" == *"["* ]] || [[ "$PROD_HOST" == *"]"* ]] \
+        || [[ "$PROD_HOST" == *":"* ]] || [[ "$PROD_HOST" == *[[:space:]]* ]] \
+        || [[ "$PROD_HOST" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
         error "PROD APK requires a DNS hostname, got '$PROD_HOST' — an IP literal is not supported; see aws/README.md"
         exit 1
     fi

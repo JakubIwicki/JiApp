@@ -108,6 +108,11 @@ aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID"
 # The default subnet auto-assigns a public IPv4; it changes on every boot.
 PUBLIC_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" \
     --query "Reservations[0].Instances[0].PublicIpAddress" --output text)
+if [ -z "$PUBLIC_IP" ] || [ "$PUBLIC_IP" = "None" ]; then
+    echo "ERROR: instance $INSTANCE_ID has no public IPv4 — the subnet does not auto-assign one." >&2
+    echo "       Enable it with: aws ec2 modify-subnet-attribute --map-public-ip-on-launch --subnet-id <subnet-id>" >&2
+    exit 1
+fi
 echo "    Public IP: $PUBLIC_IP (changes every boot)"
 
 # ── 3. Lambda + API Gateway ───────────────────────────────────
@@ -162,4 +167,6 @@ echo "  GitHub Role ARN: $GITHUB_ROLE_ARN"
 echo ""
 echo "  Save these for deploy.sh:"
 echo "    EC2_INSTANCE_ID=$INSTANCE_ID"
+echo ""
+echo "  Save this in aws/.env.prod (startup.sh reads it from /opt/jiapp/.env):"
 echo "    PUBLIC_HOSTNAME=<sub>.duckdns.org   # stable value — DuckDNS follows the IP"

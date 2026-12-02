@@ -5,7 +5,7 @@ set -euo pipefail
 
 # Signal the health watchdog to stand down while we (re)start the stack.
 touch /tmp/jiapp_deploying
-trap 'rm -f /tmp/jiapp_deploying' EXIT
+trap 'rm -f /tmp/jiapp_deploying; [[ -n "${DNS_PID:-}" ]] && kill "$DNS_PID" 2>/dev/null || true' EXIT
 
 # Retry AWS credential check — IMDS can lag behind boot on t4g/ARM
 ACCOUNT_ID=""
@@ -36,16 +36,21 @@ set -a; source /opt/jiapp/.env; set +a
 # Refresh the DuckDNS A record for this boot's auto-assigned public IP.
 # Fail-open: a DNS hiccup must never block the stack from starting.
 update_public_dns() {
-    if [ -z "${PUBLIC_HOSTNAME:-}" ] || [ -z "${DUCKDNS_TOKEN:-}" ]; then
+    if [[ -z "${PUBLIC_HOSTNAME:-}" ]] || [[ -z "${DUCKDNS_TOKEN:-}" ]]; then
         echo "[$(date)] DDNS: PUBLIC_HOSTNAME/DUCKDNS_TOKEN not set — skipping public DNS update"
+        return 0
+    fi
+
+    if [[ "$PUBLIC_HOSTNAME" != *.duckdns.org ]]; then
+        echo "[$(date)] ERROR: DDNS: PUBLIC_HOSTNAME '$PUBLIC_HOSTNAME' is not a *.duckdns.org name — skipping" >&2
         return 0
     fi
 
     local subdomain="${PUBLIC_HOSTNAME%.duckdns.org}"
     local imds_token public_ip
-    imds_token=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" \
+    imds_token=$(curl -s --connect-timeout 2 --max-time 5 --fail -X PUT "http://169.254.169.254/latest/api/token" \
         -H "X-aws-ec2-metadata-token-ttl-seconds: 60" 2>/dev/null || echo "")
-    public_ip=$(curl -s -H "X-aws-ec2-metadata-token: ${imds_token}" \
+    public_ip=$(curl -s --connect-timeout 2 --max-time 5 --fail -H "X-aws-ec2-metadata-token: ${imds_token}" \
         "http://169.254.169.254/latest/meta-data/public-ipv4" 2>/dev/null || echo "")
     if [ -z "$public_ip" ]; then
         echo "[$(date)] ERROR: DDNS: could not read public IPv4 from instance metadata" >&2
@@ -54,15 +59,14 @@ update_public_dns() {
 
     local attempt response
     for attempt in $(seq 1 5); do
-        response=$(curl -s --max-time 10 \
-            "https://www.duckdns.org/update?domains=${subdomain}&token=${DUCKDNS_TOKEN}&ip=${public_ip}" \
-            2>/dev/null || echo "")
-        if [ "$response" = "OK" ]; then
+        response=$(printf 'url = "https://www.duckdns.org/update?domains=%s&token=%s&ip=%s"\n' "$subdomain" "$DUCKDNS_TOKEN" "$public_ip" \
+            | curl -s --max-time 10 --config - 2>/dev/null || echo "")
+        if [[ "$response" = "OK" ]]; then
             echo "[$(date)] DDNS: ${PUBLIC_HOSTNAME} -> ${public_ip}"
             return 0
         fi
         echo "[$(date)] DDNS: update failed (attempt ${attempt}/5)"
-        if [ "$attempt" -lt 5 ]; then
+        if [[ "$attempt" -lt 5 ]]; then
             sleep 5
         fi
     done
@@ -111,5 +115,16 @@ for i in $(seq 1 30); do
     sleep 2
 done
 
+# Wait for the DDNS job, but never defer startup by more than 30s.
+for _ in $(seq 1 30); do
+    if ! kill -0 "$DNS_PID" 2>/dev/null; then
+        break
+    fi
+    sleep 1
+done
+if kill -0 "$DNS_PID" 2>/dev/null; then
+    echo "[$(date)] DDNS: update still running after 30s — continuing" >&2
+    kill "$DNS_PID" 2>/dev/null || true
+fi
 wait "$DNS_PID" || true
 echo "[$(date)] Startup complete — IMAGE_TAG=${IMAGE_TAG}"

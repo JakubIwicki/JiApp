@@ -8,6 +8,9 @@ from botocore.exceptions import ClientError
 
 ec2 = boto3.client("ec2")
 
+_RESPONSE_RESERVE_MS = 1500
+_MAX_POLL_SECONDS = 8.0
+
 
 def _json_response(status_code, body):
     return {
@@ -52,19 +55,25 @@ def _resolve_instance():
 
 def _wait_for_public_ip(instance_id, context):
     """Poll briefly for the instance's auto-assigned public IPv4; None if unavailable."""
-    deadline = time.monotonic() + 8
+    budget = min(
+        _MAX_POLL_SECONDS,
+        max(0.0, (context.get_remaining_time_in_millis() - _RESPONSE_RESERVE_MS) / 1000.0),
+    )
+    deadline = time.monotonic() + budget
     while time.monotonic() < deadline:
+        if context.get_remaining_time_in_millis() < _RESPONSE_RESERVE_MS:
+            return None
         try:
             resp = ec2.describe_instances(InstanceIds=[instance_id])
             inst = resp["Reservations"][0]["Instances"][0]
             public_ip = inst.get("PublicIpAddress")
             if public_ip:
                 return public_ip
-        except ClientError as exc:
+        except Exception as exc:
             print(f"Failed to read public IP: {exc}")
             return None
 
-        if context.get_remaining_time_in_millis() < 1500:
+        if context.get_remaining_time_in_millis() < _RESPONSE_RESERVE_MS:
             return None
         time.sleep(1)
 

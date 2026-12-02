@@ -13,9 +13,15 @@ import types
 import unittest
 from unittest import mock
 
+_FAKE_MODULE_NAMES = ("boto3", "botocore", "botocore.exceptions")
+
 
 class FakeClientError(Exception):
     pass
+
+
+class FakeReadTimeoutError(Exception):
+    """Stands in for botocore's transport-level ReadTimeoutError."""
 
 
 class FakeEC2:
@@ -50,11 +56,14 @@ class FakeTime:
 
 
 class FakeContext:
-    def __init__(self, remaining_ms=10000):
-        self.remaining_ms = remaining_ms
+    def __init__(self, clock, remaining_ms=10000):
+        self._clock = clock
+        self._started = clock.now
+        self._remaining_ms = remaining_ms
 
     def get_remaining_time_in_millis(self):
-        return self.remaining_ms
+        elapsed_ms = int((self._clock.now - self._started) * 1000)
+        return self._remaining_ms - elapsed_ms
 
 
 def _install_fake_aws_modules():
@@ -68,8 +77,21 @@ def _install_fake_aws_modules():
     sys.modules["botocore.exceptions"] = exceptions
 
 
+_PRIOR_AWS_MODULES = {name: sys.modules.get(name) for name in _FAKE_MODULE_NAMES}
 _install_fake_aws_modules()
 import starter  # noqa: E402
+
+
+def setUpModule():
+    _install_fake_aws_modules()
+
+
+def tearDownModule():
+    for name, previous in _PRIOR_AWS_MODULES.items():
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
 
 
 class StarterHandlerTests(unittest.TestCase):
@@ -87,7 +109,7 @@ class StarterHandlerTests(unittest.TestCase):
         os.environ.pop("EC2_INSTANCE_ID", None)
         self.addCleanup(env_patch.stop)
 
-    def test_Handler_PublicIpAppearsMidPoll_ReturnsIp(self):
+    def test_PublicIpAppearsMidPoll_ReturnsIp(self):
         self.fake_ec2.describe_responses = [
             _instance(state="stopped"),
             _instance(state="pending"),
@@ -102,11 +124,11 @@ class StarterHandlerTests(unittest.TestCase):
         self.assertEqual(body["state"], "pending")
         self.assertEqual(body["publicIpAddress"], "203.0.113.7")
         self.assertEqual(len(self.fake_ec2.start_calls), 1)
-        self.assertLessEqual(len(self.fake_ec2.describe_calls), 5)
+        self.assertEqual(len(self.fake_ec2.describe_calls), 4)
 
-    def test_Handler_PublicIpNeverAppears_ReturnsNoneWithinDeadline(self):
+    def test_PublicIpNeverAppears_ReturnsNoneAfterEightSeconds(self):
         self.fake_ec2.describe_responses = [_instance(state="stopped")] + [
-            _instance(state="pending") for _ in range(50)
+            _instance(state="pending") for _ in range(20)
         ]
 
         response = self._invoke()
@@ -115,10 +137,10 @@ class StarterHandlerTests(unittest.TestCase):
         self.assertEqual(response["statusCode"], 200)
         self.assertIsNone(body["publicIpAddress"])
         poll_calls = len(self.fake_ec2.describe_calls) - 1
-        self.assertGreaterEqual(poll_calls, 1)
-        self.assertLessEqual(poll_calls, 8)
+        self.assertEqual(poll_calls, 8)
+        self.assertEqual(self.fake_time.now, 8.0)
 
-    def test_Handler_AlreadyRunning_ReturnsIpWithoutStarting(self):
+    def test_AlreadyRunning_ReturnsIpWithoutStarting(self):
         self.fake_ec2.describe_responses = [
             _instance(state="running", public_ip="203.0.113.9")
         ]
@@ -131,7 +153,7 @@ class StarterHandlerTests(unittest.TestCase):
         self.assertEqual(body["publicIpAddress"], "203.0.113.9")
         self.assertEqual(self.fake_ec2.start_calls, [])
 
-    def test_Handler_Pending_ReturnsIpWithoutStarting(self):
+    def test_Pending_ReturnsIpWithoutStarting(self):
         self.fake_ec2.describe_responses = [_instance(state="pending")]
 
         response = self._invoke()
@@ -142,7 +164,7 @@ class StarterHandlerTests(unittest.TestCase):
         self.assertIsNone(body["publicIpAddress"])
         self.assertEqual(self.fake_ec2.start_calls, [])
 
-    def test_Handler_DescribeRaisesClientError_Returns503(self):
+    def test_DescribeRaisesClientError_Returns503(self):
         os.environ["EC2_INSTANCE_ID"] = "i-env"
         self.fake_ec2.describe_responses = [
             FakeClientError("stale id"),
@@ -154,8 +176,11 @@ class StarterHandlerTests(unittest.TestCase):
         body = json.loads(response["body"])
         self.assertEqual(response["statusCode"], 503)
         self.assertEqual(body["state"], "error")
+        self.assertEqual(self.fake_ec2.start_calls, [])
+        self.assertEqual(self.fake_ec2.describe_calls[0], {"InstanceIds": ["i-env"]})
+        self.assertIn("Filters", self.fake_ec2.describe_calls[1])
 
-    def test_Handler_InstanceNotFound_Returns503(self):
+    def test_InstanceNotFound_Returns503(self):
         self.fake_ec2.describe_responses = [_empty_reservations()]
 
         response = self._invoke()
@@ -163,9 +188,65 @@ class StarterHandlerTests(unittest.TestCase):
         body = json.loads(response["body"])
         self.assertEqual(response["statusCode"], 503)
         self.assertEqual(body["state"], "error")
+        self.assertEqual(self.fake_ec2.start_calls, [])
 
-    def _invoke(self):
-        return starter.handler({}, FakeContext())
+    def test_ContextNearDeadline_ReturnsNoneAfterOnePoll(self):
+        self.fake_ec2.describe_responses = [
+            _instance(state="stopped"),
+            _instance(state="pending"),
+        ]
+
+        response = self._invoke(FakeContext(self.fake_time, remaining_ms=2000))
+
+        body = json.loads(response["body"])
+        self.assertEqual(response["statusCode"], 200)
+        self.assertIsNone(body["publicIpAddress"])
+        self.assertEqual(len(self.fake_ec2.start_calls), 1)
+        self.assertEqual(len(self.fake_ec2.describe_calls) - 1, 1)
+
+    def test_PollRaisesClientError_ReturnsNoneWith200(self):
+        self.fake_ec2.describe_responses = [
+            _instance(state="stopped"),
+            FakeClientError("poll failed"),
+        ]
+
+        response = self._invoke()
+
+        body = json.loads(response["body"])
+        self.assertEqual(response["statusCode"], 200)
+        self.assertIsNone(body["publicIpAddress"])
+        self.assertEqual(len(self.fake_ec2.start_calls), 1)
+
+    def test_PollRaisesTransportError_ReturnsNoneWith200(self):
+        self.fake_ec2.describe_responses = [
+            _instance(state="stopped"),
+            FakeReadTimeoutError("read timed out"),
+        ]
+
+        response = self._invoke()
+
+        body = json.loads(response["body"])
+        self.assertEqual(response["statusCode"], 200)
+        self.assertIsNone(body["publicIpAddress"])
+        self.assertEqual(len(self.fake_ec2.start_calls), 1)
+
+    def test_EnvInstanceIdSet_ReturnsIpFromEnvDescribe(self):
+        os.environ["EC2_INSTANCE_ID"] = "i-env"
+        self.fake_ec2.describe_responses = [
+            _instance(instance_id="i-env", state="running", public_ip="203.0.113.11")
+        ]
+
+        response = self._invoke()
+
+        body = json.loads(response["body"])
+        self.assertEqual(response["statusCode"], 200)
+        self.assertEqual(body["publicIpAddress"], "203.0.113.11")
+        self.assertEqual(self.fake_ec2.describe_calls, [{"InstanceIds": ["i-env"]}])
+
+    def _invoke(self, context=None):
+        if context is None:
+            context = FakeContext(self.fake_time)
+        return starter.handler({}, context)
 
 
 def _instance(instance_id="i-123", state="stopped", public_ip=None):

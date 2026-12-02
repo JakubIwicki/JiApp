@@ -125,6 +125,7 @@ systemctl start jiapp-health.timer 2>/dev/null || true
 # Login to ECR and start
 aws ecr get-login-password --region ${REGION} | docker login --username AWS --password-stdin ${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com
 aws s3 cp s3://${BUCKET}/ec2/.env /opt/jiapp/.env --region ${REGION} 2>/dev/null || true
+chmod 600 /opt/jiapp/.env
 set -a; source /opt/jiapp/.env; set +a
 export ECR_BASE=${ECR_BASE}
 IMAGE_TAG=$(aws s3 cp "s3://${BUCKET}/current-tag.txt" - --region ${REGION} 2>/dev/null || echo "latest")

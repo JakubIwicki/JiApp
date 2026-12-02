@@ -42,6 +42,8 @@ new externally-routed path, a migration, a new secret). Public repo — put env-
       the pull+recreate is dispatched async).
 - [ ] **External** health (not SSM-localhost): `curl -sS --cacert backend/certs/prod/jiapp-ca.crt https://<public-hostname>:6700/health` → `200 healthy`.
       `HTTP 000` = gateway unreachable/crash-looping → read `docker logs jiapp-gateway-1`.
+      The hostname check applies once Phase 2 of the cutover has issued the dual-SAN
+      certificate; before that, the IP form (`curl -sSk https://<public-ip>:6700/health`) still works.
 - [ ] **Re-test the behavior you changed** (a 200 on `/health` does not prove the new code works).
 
 ---
