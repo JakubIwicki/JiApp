@@ -30,7 +30,7 @@ for arg in "$@"; do
         --help|-h)
             echo "Usage: $0 [--prod|--dev] [--release] [--install] [--clean]"
             echo ""
-            echo "  --prod       Build PRODUCTION (AWS) APK — Elastic IP gateway, Wake Lambda, prod CA"
+            echo "  --prod       Build PRODUCTION (AWS) APK — public-hostname gateway, Wake Lambda, prod CA"
             echo "  --dev        Build DEV (LAN) APK — dev machine IP, no Wake URL, dev CA"
             echo "  --release    Build release APK with signing + version bump"
             echo "  --install    Install APK to connected device via adb after build"
@@ -103,6 +103,14 @@ if $PROD; then
         error "JIAPP_API_URL not set in .env — required for PROD build"
         exit 1
     fi
+    PROD_HOST=$(echo "$API_BASE_URL" | sed -E 's|^https?://([^:/]+).*|\1|')
+    if [ -z "$PROD_HOST" ] || [[ "$PROD_HOST" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        error "PROD APK requires a DNS hostname, got '$PROD_HOST' — an IP literal is not supported; see aws/README.md"
+        exit 1
+    fi
+    if [ -n "${JIAPP_PROD_IP:-}" ]; then
+        warn "JIAPP_PROD_IP is obsolete and ignored — the prod hostname is derived from JIAPP_API_URL"
+    fi
 else
     API_BASE_URL="${JIAPP_DEV_API_URL:-}"
     WAKE_API_URL_VAL=""
@@ -133,14 +141,10 @@ sed -i '/<!-- PROD_IP_BEGIN -->/,/<!-- PROD_IP_END -->/{ /<!-- PROD_IP_BEGIN -->
     "$NETWORK_SECURITY_CONFIG"
 
 if $PROD; then
-    # ── Prod build: inject JIAPP_PROD_IP ─────────────────────────────────
-    if [ -n "${JIAPP_PROD_IP:-}" ]; then
-        sed -i "s|<!-- PROD_IP_BEGIN -->|&\n        <domain includeSubdomains=\"false\">$JIAPP_PROD_IP</domain>|" \
-            "$NETWORK_SECURITY_CONFIG"
-        success "Injected PROD_IP=$JIAPP_PROD_IP into network_security_config.xml (prod-CA block)"
-    else
-        warn "JIAPP_PROD_IP not set in .env — production CA domain not injected"
-    fi
+    # ── Prod build: inject the hostname derived from JIAPP_API_URL ───────
+    sed -i "s|<!-- PROD_IP_BEGIN -->|&\n        <domain includeSubdomains=\"false\">$PROD_HOST</domain>|" \
+        "$NETWORK_SECURITY_CONFIG"
+    success "Injected $PROD_HOST into network_security_config.xml (prod-CA block)"
 else
     # ── Dev build: inject dev machine LAN IP ─────────────────────────────
     DEVICE_HOST=$(echo "$API_BASE_URL" | sed -E 's|^https?://([^:/]+).*|\1|')

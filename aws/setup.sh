@@ -12,7 +12,7 @@ echo "==> AWS Account: $ACCOUNT_ID | Region: $REGION"
 # ── 1. CloudFormation stack (ECR, S3, IAM, SG) ─────────────────
 
 echo ""
-echo "==> [1/4] Deploying CloudFormation stack..."
+echo "==> [1/3] Deploying CloudFormation stack..."
 aws cloudformation deploy \
     --region "$REGION" \
     --stack-name jiapp-infra \
@@ -78,7 +78,7 @@ echo "    Downloads bucket ready: s3://${DOWNLOADS_BUCKET}/"
 # ── 2. EC2 instance ───────────────────────────────────────────
 
 echo ""
-echo "==> [2/4] Launching EC2 (t4g.small, ARM)..."
+echo "==> [2/3] Launching EC2 (t4g.small, ARM)..."
 AMI_ID=$(aws ec2 describe-images --region "$REGION" --owners amazon \
     --filters "Name=name,Values=al2023-ami-minimal-2023*-kernel-6.1-arm64" \
               "Name=state,Values=available" "Name=architecture,Values=arm64" \
@@ -105,19 +105,15 @@ INSTANCE_ID=$(aws ec2 run-instances \
 echo "    Instance: $INSTANCE_ID"
 aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID"
 
-# ── 3. Elastic IP ─────────────────────────────────────────────
+# The default subnet auto-assigns a public IPv4; it changes on every boot.
+PUBLIC_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" \
+    --query "Reservations[0].Instances[0].PublicIpAddress" --output text)
+echo "    Public IP: $PUBLIC_IP (changes every boot)"
+
+# ── 3. Lambda + API Gateway ───────────────────────────────────
 
 echo ""
-echo "==> [3/4] Allocating Elastic IP..."
-ALLOC_ID=$(aws ec2 allocate-address --region "$REGION" --domain vpc --query "AllocationId" --output text)
-EIP=$(aws ec2 describe-addresses --region "$REGION" --allocation-ids "$ALLOC_ID" --query "Addresses[0].PublicIp" --output text)
-aws ec2 associate-address --region "$REGION" --instance-id "$INSTANCE_ID" --allocation-id "$ALLOC_ID"
-echo "    $EIP -> $INSTANCE_ID"
-
-# ── 4. Lambda + API Gateway ───────────────────────────────────
-
-echo ""
-echo "==> [4/4] Deploying Lambda + API Gateway..."
+echo "==> [3/3] Deploying Lambda + API Gateway..."
 LAMBDA_DIR="${SCRIPT_DIR}/lambda"
 ZIP_FILE="/tmp/jiapp-starter.zip"
 (cd "$LAMBDA_DIR" && zip -j "$ZIP_FILE" starter.py)
@@ -160,10 +156,10 @@ echo " Setup Complete"
 echo "════════════════════════════════════════════════════════"
 echo ""
 echo "  EC2 Instance:    $INSTANCE_ID"
-echo "  Elastic IP:      $EIP"
+echo "  Public IP:       $PUBLIC_IP  (changes every boot — DNS handles it)"
 echo "  Wake-up URL:     $API_URL/start"
 echo "  GitHub Role ARN: $GITHUB_ROLE_ARN"
 echo ""
 echo "  Save these for deploy.sh:"
 echo "    EC2_INSTANCE_ID=$INSTANCE_ID"
-echo "    ELASTIC_IP=$EIP"
+echo "    PUBLIC_HOSTNAME=<sub>.duckdns.org   # stable value — DuckDNS follows the IP"

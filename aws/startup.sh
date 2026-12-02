@@ -33,6 +33,44 @@ cd /opt/jiapp
 # Source secrets first (JWT_KEY, CERT_PASSWORD, etc.) — may contain stale IMAGE_TAG
 set -a; source /opt/jiapp/.env; set +a
 
+# Refresh the DuckDNS A record for this boot's auto-assigned public IP.
+# Fail-open: a DNS hiccup must never block the stack from starting.
+update_public_dns() {
+    if [ -z "${PUBLIC_HOSTNAME:-}" ] || [ -z "${DUCKDNS_TOKEN:-}" ]; then
+        echo "[$(date)] DDNS: PUBLIC_HOSTNAME/DUCKDNS_TOKEN not set — skipping public DNS update"
+        return 0
+    fi
+
+    local subdomain="${PUBLIC_HOSTNAME%.duckdns.org}"
+    local imds_token public_ip
+    imds_token=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" \
+        -H "X-aws-ec2-metadata-token-ttl-seconds: 60" 2>/dev/null || echo "")
+    public_ip=$(curl -s -H "X-aws-ec2-metadata-token: ${imds_token}" \
+        "http://169.254.169.254/latest/meta-data/public-ipv4" 2>/dev/null || echo "")
+    if [ -z "$public_ip" ]; then
+        echo "[$(date)] ERROR: DDNS: could not read public IPv4 from instance metadata" >&2
+        return 0
+    fi
+
+    local attempt response
+    for attempt in $(seq 1 5); do
+        response=$(curl -s --max-time 10 \
+            "https://www.duckdns.org/update?domains=${subdomain}&token=${DUCKDNS_TOKEN}&ip=${public_ip}" \
+            2>/dev/null || echo "")
+        if [ "$response" = "OK" ]; then
+            echo "[$(date)] DDNS: ${PUBLIC_HOSTNAME} -> ${public_ip}"
+            return 0
+        fi
+        echo "[$(date)] DDNS: update failed (attempt ${attempt}/5)"
+        if [ "$attempt" -lt 5 ]; then
+            sleep 5
+        fi
+    done
+
+    echo "[$(date)] ERROR: DDNS: update for ${PUBLIC_HOSTNAME} failed after 5 attempts" >&2
+    return 0
+}
+
 # Pull latest deploy tag from S3 (takes priority over any stale IMAGE_TAG in .env)
 IMAGE_TAG=$(aws s3 cp "s3://${BUCKET}/current-tag.txt" - 2>/dev/null || echo "latest")
 echo "[$(date)] Deploying IMAGE_TAG=${IMAGE_TAG}"
@@ -50,6 +88,10 @@ done
 # Export for docker compose interpolation
 export IMAGE_TAG
 export ECR_BASE="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com/jiapp"
+
+# Refresh DNS in parallel with the image pull.
+update_public_dns &
+DNS_PID=$!
 
 # Pull images
 echo "[$(date)] Pulling images..."
@@ -69,4 +111,5 @@ for i in $(seq 1 30); do
     sleep 2
 done
 
+wait "$DNS_PID" || true
 echo "[$(date)] Startup complete — IMAGE_TAG=${IMAGE_TAG}"
